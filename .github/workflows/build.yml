@@ -15,26 +15,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check repository files
+        shell: pwsh
+        run: |
+          Get-ChildItem | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          $need = 'sap_manager.cpp','SapManager.rc','resource.h','sap_manager.ico','smalls.ico'
+          $missing = $need | Where-Object { -not (Test-Path $_) }
+          if ($missing) {
+            Write-Host "::error::Missing files in repository root: $($missing -join ', ')"
+            exit 1
+          }
+
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      # Сборка напрямую через rc.exe и cl.exe: не зависит от версии набора инструментов в .vcxproj
-      - name: Build sap_manager.exe (с иконками)
-        shell: cmd
+      - name: Compile resources (icons)
+        shell: pwsh
         run: |
-          dir
-          mkdir dist
-          mkdir obj
-          rc /nologo /fo obj\SapManager.res SapManager.rc
-          if errorlevel 1 exit /b 1
-          cl /nologo /O2 /EHsc /MT /std:c++17 /utf-8 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS sap_manager.cpp obj\SapManager.res /Fo:obj\ /Fe:dist\sap_manager.exe /link /SUBSYSTEM:WINDOWS
-          if errorlevel 1 exit /b 1
-          if exist saplogon_options.reg copy /Y saplogon_options.reg dist\
-          if exist saplogon_options_HKCU.reg copy /Y saplogon_options_HKCU.reg dist\
-          if exist set_xml_path.reg copy /Y set_xml_path.reg dist\
-          dir dist
-          exit /b 0
+          New-Item -ItemType Directory -Force obj, dist | Out-Null
+          $out = & rc /nologo /fo obj\SapManager.res SapManager.rc 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            $out | Select-Object -First 15 | ForEach-Object { Write-Host "::error::rc: $_" }
+            exit 1
+          }
+
+      - name: Build sap_manager.exe
+        shell: pwsh
+        run: |
+          $clArgs = @('/nologo','/O2','/EHsc','/MT','/std:c++17','/utf-8','/DUNICODE','/D_UNICODE','/D_CRT_SECURE_NO_WARNINGS',
+                    'sap_manager.cpp','obj\SapManager.res','/Fo:obj\','/Fe:dist\sap_manager.exe','/link','/SUBSYSTEM:WINDOWS')
+          $out = & cl @clArgs 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            $out | Where-Object { $_ -match 'error' } | Select-Object -First 15 | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
+          foreach ($f in 'saplogon_options.reg','saplogon_options_HKCU.reg','set_xml_path.reg') {
+            if (Test-Path $f) { Copy-Item $f dist\ }
+          }
+          Get-ChildItem dist | Select-Object Name, Length | Format-Table | Out-String | Write-Host
 
       - uses: actions/upload-artifact@v4
         with:
