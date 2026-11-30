@@ -27,6 +27,21 @@
 #include <string>
 #include <vector>
 
+#if defined(__has_include)
+#if __has_include("resource.h")
+#include "resource.h"
+#endif
+#else
+#include "resource.h"
+#endif
+// Запасные значения, если resource.h не подключился (должны совпадать с resource.h и SapManager.rc)
+#ifndef IDI_APP
+#define IDI_APP 101
+#endif
+#ifndef IDI_SMALL
+#define IDI_SMALL 102
+#endif
+
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "wtsapi32.lib")
@@ -59,7 +74,7 @@ static const wchar_t* REMOTE_TMP_REG = L"C:\\Windows\\Temp\\ps_sap_user.reg";
 enum {
     IDC_PC = 100, IDC_USER, IDC_PASS, IDC_REGUSER, IDC_RUNAS,
     IDC_CHK0 = 120,  // 7 флажков: 120..126
-    IDC_BTN_INSTALL = 140, IDC_BTN_UNINSTALL, IDC_BTN_CRYPTO, IDC_BTN_REG, IDC_BTN_STATUS,
+    IDC_BTN_INSTALL = 140, IDC_BTN_UNINSTALL, IDC_BTN_CRYPTO, IDC_BTN_REG, IDC_BTN_SNC, IDC_BTN_STATUS,
     IDC_PATH0 = 200,    // поля путей: 200..206
     IDC_BROWSE0 = 220,  // кнопки "...": 220..226
     IDC_LOG = 160
@@ -67,7 +82,7 @@ enum {
 static const int NCOMP = 7;
 static const UINT WM_APP_LOG = WM_APP + 1;
 static const UINT WM_APP_DONE = WM_APP + 2;
-enum Task { T_STATUS, T_INSTALL, T_UNINSTALL, T_CRYPTO, T_REG };
+enum Task { T_STATUS, T_INSTALL, T_UNINSTALL, T_CRYPTO, T_REG, T_SNC };
 
 static const wchar_t* COMP_NAMES[NCOMP] = {
     L"SAP GUI 7.70",
@@ -91,6 +106,7 @@ static HFONT g_font = nullptr, g_monoFont = nullptr;
 static wstring g_pc, g_user, g_pass, g_regUser, g_pse, g_exeDir;
 static bool g_sel[NCOMP] = {};
 static volatile bool g_busy = false;
+static wstring g_sncOverride;     // [Settings] SncLib из ini: путь к библиотеке для SNC_LIB (необязательно)
 static bool g_local = false;      // пустое имя ПК = локальный компьютер
 static wstring g_path[NCOMP];     // пути к файлам установки (из полей/ini)
 static bool g_runAsUser = false;  // true: процесс на ПК от указанной учётки (-u), false: от SYSTEM (-s)
@@ -738,6 +754,160 @@ static bool copyCrypto() {
     return all;
 }
 
+// ---------- SNC: sncgss32.dll и переменная SNC_LIB ----------
+// "C:\x" -> "\\PC\C$\x" (любая буква диска); локально без изменений
+static wstring anyDrivePath(const wstring& p) {
+    if (g_local || p.size() < 3 || p[1] != L':') return p;
+    return L"\\\\" + g_pc + L"\\" + wstring(1, p[0]) + L"$\\" + p.substr(3);
+}
+
+static wstring lowerW(wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+static void replaceCI(wstring& s, const wstring& k, const wstring& v) {
+    wstring ls = lowerW(s), lk = lowerW(k);
+    size_t p;
+    while ((p = ls.find(lk)) != wstring::npos) {
+        s.replace(p, k.size(), v);
+        ls = lowerW(s);
+    }
+}
+
+static wstring expandKnown(wstring v) {
+    replaceCI(v, L"%ProgramFiles(x86)%", L"C:\\Program Files (x86)");
+    replaceCI(v, L"%ProgramFiles%", L"C:\\Program Files");
+    replaceCI(v, L"%ProgramW6432%", L"C:\\Program Files");
+    replaceCI(v, L"%SystemRoot%", L"C:\\Windows");
+    replaceCI(v, L"%windir%", L"C:\\Windows");
+    replaceCI(v, L"%SystemDrive%", L"C:");
+    return v;
+}
+
+// Читает системную переменную среды (HKLM\...\Session Manager\Environment).
+// 0 = найдена, 1 = не задана, 2 = реестр недоступен
+static int readSystemEnv(const wstring& name, wstring& val) {
+    HKEY root = nullptr;
+    if (RegConnectRegistryW(g_local ? nullptr : (L"\\\\" + g_pc).c_str(), HKEY_LOCAL_MACHINE, &root) != ERROR_SUCCESS) return 2;
+    HKEY k = nullptr;
+    LONG e = RegOpenKeyExW(root, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", 0,
+                           KEY_READ | KEY_WOW64_64KEY, &k);
+    int res = 2;
+    if (e == ERROR_SUCCESS) {
+        DWORD type = 0, sz = 0;
+        LONG q = RegQueryValueExW(k, name.c_str(), nullptr, &type, nullptr, &sz);
+        if (q == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && sz >= sizeof(wchar_t)) {
+            std::vector<wchar_t> b(sz / sizeof(wchar_t) + 1, 0);
+            if (RegQueryValueExW(k, name.c_str(), nullptr, &type, (LPBYTE)b.data(), &sz) == ERROR_SUCCESS) {
+                val = trim(wstring(b.data()));
+                res = 0;
+            }
+        } else if (q == ERROR_FILE_NOT_FOUND) res = 1;
+        else if (q == ERROR_SUCCESS) res = 1;
+        RegCloseKey(k);
+    }
+    RegCloseKey(root);
+    return res;
+}
+
+// Какую библиотеку прописывать в SNC_LIB: ini, SLC (sncgss32.dll) или sapcrypto.dll из папки SAP GUI
+static wstring findSncCandidate(wstring* source = nullptr) {
+    if (!g_sncOverride.empty() && exists(anyDrivePath(g_sncOverride))) {
+        if (source) *source = L"ini, параметр SncLib";
+        return g_sncOverride;
+    }
+    const wchar_t* slc[] = {
+        L"C:\\Program Files\\SAP\\FrontEnd\\SecureLogin\\lib\\sncgss32.dll",
+        L"C:\\Program Files (x86)\\SAP\\FrontEnd\\SecureLogin\\lib\\sncgss32.dll"};
+    for (auto c : slc)
+        if (exists(anyDrivePath(c))) {
+            if (source) *source = L"SAP Secure Login Client";
+            return c;
+        }
+    wstring cr = guiDir() + L"\\sapcrypto.dll";
+    if (exists(anyDrivePath(cr))) {
+        if (source) *source = L"SAP Crypto (папка SAP GUI)";
+        return cr;
+    }
+    return L"";
+}
+
+static bool checkSnc() {
+    out(L"SNC (защищённое соединение):");
+    wstring lib;
+    int r = readSystemEnv(L"SNC_LIB", lib);
+    bool libOk = false;
+    if (r == 0) {
+        wstring path = expandKnown(lib);
+        if (path.find(L'%') != wstring::npos) {
+            out(L"  [ВНИМАНИЕ] SNC_LIB = " + lib + L" (содержит переменные, путь не проверен)");
+            libOk = true;
+        } else if (exists(anyDrivePath(path))) {
+            out(L"  [OK] SNC_LIB = " + lib + L"  (файл найден)");
+            libOk = true;
+        } else {
+            out(L"  [ОШИБКА] SNC_LIB = " + lib + L", но файл не найден: SAP Logon выдаст SNCERR_INIT / ошибка 126");
+        }
+    } else if (r == 1) {
+        out(L"  [НЕТ] Системная переменная SNC_LIB не задана (SAP GUI будет искать sncgss32.dll и выдаст SNCERR_INIT)");
+    } else {
+        out(L"  [?] SNC_LIB: реестр недоступен (служба удалённого реестра не запущена), проверка пропущена");
+        return true;
+    }
+    if (libOk) return true;
+
+    wstring src;
+    wstring cand = findSncCandidate(&src);
+    if (!cand.empty())
+        out(L"  Найдена библиотека (" + src + L"): " + cand + L"\n  Нажмите \"Исправить SNC\", чтобы прописать SNC_LIB.");
+    else
+        out(L"  [НЕТ] Не найдены ни sncgss32.dll (SAP Secure Login Client), ни sapcrypto.dll в папке SAP GUI. "
+            L"Установите SAP Secure Login Client и/или скопируйте SAP Crypto.");
+    return false;
+}
+
+// Прописывает системную переменную SNC_LIB, если она не задана или указывает на несуществующий файл
+static void fixSnc() {
+    out(L"=== Исправление SNC (SNC_LIB) на " + g_pc + L" ===");
+    wstring cur;
+    int r = readSystemEnv(L"SNC_LIB", cur);
+    if (r == 0) {
+        wstring pth = expandKnown(cur);
+        if (pth.find(L'%') == wstring::npos && exists(anyDrivePath(pth))) {
+            out(L"[OK] SNC_LIB уже указывает на существующий файл: " + cur + L". Изменений не требуется.");
+            return;
+        }
+    }
+    if (!g_sncOverride.empty() && !exists(anyDrivePath(g_sncOverride)))
+        out(L"[ВНИМАНИЕ] Файл из ini (SncLib) не найден: " + g_sncOverride);
+
+    wstring src;
+    wstring lib = findSncCandidate(&src);
+    if (lib.empty()) {
+        out(L"[ОШИБКА] Не найдена библиотека для SNC: нет sncgss32.dll (SAP Secure Login Client) и sapcrypto.dll (SAP Crypto). "
+            L"Установите компонент 4 и/или 5 либо задайте путь в sap_manager.ini ([Settings] SncLib=).");
+        return;
+    }
+    out(L"Библиотека SNC (" + src + L"): " + lib);
+    if (r == 2 && !yn(L"Не удалось прочитать текущее значение SNC_LIB. Записать SNC_LIB = " + lib + L" ?")) {
+        out(L"Отменено.");
+        return;
+    }
+    int rc = runPse(L"reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\" /v SNC_LIB /t REG_SZ /d \"" +
+                    lib + L"\" /f");
+    if (rc != 0) {
+        out(L"[ОШИБКА] reg add завершился с кодом " + std::to_wstring(rc));
+        return;
+    }
+    if (g_local)
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 3000, nullptr);
+    wstring v2;
+    if (readSystemEnv(L"SNC_LIB", v2) == 0) out(L"[OK] SNC_LIB = " + v2);
+    else out(L"[OK] SNC_LIB записана (проверка недоступна).");
+    out(L"Чтобы переменная применилась, пользователю нужно выйти из Windows и войти снова (или перезагрузить ПК).");
+}
+
 // ---------- статус ----------
 static bool sapInstalled() { return exists(adminPath(guiDir() + L"\\saplogon.exe")); }
 
@@ -755,6 +925,8 @@ static void showStatus() {
     out(L"Компоненты SAP Crypto:");
     int bad = checkCrypto(true);
     out(bad == 0 ? wstring(L"[OK] Все компоненты Crypto на месте.") : L"[ВНИМАНИЕ] Проблемных компонентов: " + std::to_wstring(bad));
+
+    checkSnc();
 
     SvcInfo s = g_local ? SvcInfo() : queryRemoteRegistry();
     if (g_local) { /* для локального ПК не показываем */ }
@@ -810,6 +982,7 @@ static void doInstall() {
     if (g_sel[5]) regs.push_back(xmlRegPath());
     if (g_sel[6]) regs.push_back(optionsRegPath());
     if (!regs.empty()) applyRegFiles(regs);
+    if (g_sel[3] || g_sel[4]) fixSnc();  // чтобы SAP Logon не выдавал SNCERR_INIT (sncgss32.dll)
     showStatus();
 }
 
@@ -851,6 +1024,7 @@ static DWORD WINAPI worker(LPVOID) {
             case T_INSTALL: doInstall(); break;
             case T_UNINSTALL: doUninstall(); break;
             case T_CRYPTO: doCrypto(); break;
+            case T_SNC: fixSnc(); break;
             case T_REG: { std::vector<wstring> regs; regs.push_back(xmlRegPath()); regs.push_back(optionsRegPath()); applyRegFiles(regs); break; }
         }
     }
@@ -900,6 +1074,9 @@ static void loadPathsToUi() {
         if (v.empty()) v = defaultPath(i);
         SetWindowTextW(GetDlgItem(g_hwnd, IDC_PATH0 + i), v.c_str());
     }
+    wchar_t t[8] = {};
+    GetPrivateProfileStringW(L"Settings", L"SncLib", L"\x01", t, 8, iniFile().c_str());
+    if (t[0] == 1) WritePrivateProfileStringW(L"Settings", L"SncLib", L"", iniFile().c_str());
     savePathsFromUi();  // допишет значения по умолчанию в ini
 }
 
@@ -915,7 +1092,7 @@ static void browseFor(int i) {
     wstring res;
     if (isFileComp(i)) {
         wchar_t buf[2048] = {};
-        if (cur.size() < 2000) wcscpy(buf, cur.c_str());
+        lstrcpynW(buf, cur.c_str(), 2048);
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof ofn;
         ofn.hwndOwner = g_hwnd;
@@ -977,6 +1154,11 @@ static void startTask(Task t) {
     g_pass = getText(GetDlgItem(g_hwnd, IDC_PASS));
     g_regUser = trim(getText(GetDlgItem(g_hwnd, IDC_REGUSER)));
     g_runAsUser = Button_GetCheck(GetDlgItem(g_hwnd, IDC_RUNAS)) == BST_CHECKED;
+    {
+        wchar_t sb[2048] = {};
+        GetPrivateProfileStringW(L"Settings", L"SncLib", L"", sb, 2048, iniFile().c_str());
+        g_sncOverride = trim(sb);
+    }
     for (int i = 0; i < NCOMP; i++) g_sel[i] = Button_GetCheck(GetDlgItem(g_hwnd, IDC_CHK0 + i)) == BST_CHECKED;
     g_task = t;
     g_busy = true;
@@ -1018,11 +1200,12 @@ static void createControls() {
         mk(L"BUTTON", L"...", WS_TABSTOP | BS_PUSHBUTTON, 715, y - 2, 30, 24, IDC_BROWSE0 + i);
     }
 
-    mk(L"BUTTON", L"Установить выбранное", WS_TABSTOP | BS_DEFPUSHBUTTON, 10, 300, 170, 30, IDC_BTN_INSTALL);
-    mk(L"BUTTON", L"Удалить SAP", WS_TABSTOP | BS_PUSHBUTTON, 190, 300, 110, 30, IDC_BTN_UNINSTALL);
-    mk(L"BUTTON", L"Crypto: проверить", WS_TABSTOP | BS_PUSHBUTTON, 310, 300, 150, 30, IDC_BTN_CRYPTO);
-    mk(L"BUTTON", L"Reg пользователю", WS_TABSTOP | BS_PUSHBUTTON, 470, 300, 150, 30, IDC_BTN_REG);
-    mk(L"BUTTON", L"Статус", WS_TABSTOP | BS_PUSHBUTTON, 630, 300, 125, 30, IDC_BTN_STATUS);
+    mk(L"BUTTON", L"Установить", WS_TABSTOP | BS_DEFPUSHBUTTON, 10, 300, 125, 30, IDC_BTN_INSTALL);
+    mk(L"BUTTON", L"Удалить SAP", WS_TABSTOP | BS_PUSHBUTTON, 143, 300, 110, 30, IDC_BTN_UNINSTALL);
+    mk(L"BUTTON", L"Crypto", WS_TABSTOP | BS_PUSHBUTTON, 261, 300, 100, 30, IDC_BTN_CRYPTO);
+    mk(L"BUTTON", L"Reg пользователю", WS_TABSTOP | BS_PUSHBUTTON, 369, 300, 145, 30, IDC_BTN_REG);
+    mk(L"BUTTON", L"Исправить SNC", WS_TABSTOP | BS_PUSHBUTTON, 522, 300, 130, 30, IDC_BTN_SNC);
+    mk(L"BUTTON", L"Статус", WS_TABSTOP | BS_PUSHBUTTON, 660, 300, 95, 30, IDC_BTN_STATUS);
 
     g_hLog = mk(L"EDIT", L"", WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
                 10, 340, 745, 300, IDC_LOG, WS_EX_CLIENTEDGE);
@@ -1044,6 +1227,16 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_CREATE:
             g_hwnd = h;
             createControls();
+            {
+                // значок в заголовке окна и на панели задач (дополнительно к значкам класса окна)
+                HINSTANCE hi2 = GetModuleHandleW(nullptr);
+                HICON big = (HICON)LoadImageW(hi2, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                                              GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+                HICON sm = (HICON)LoadImageW(hi2, MAKEINTRESOURCEW(IDI_SMALL), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                             GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+                if (big) SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)big);
+                if (sm) SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)sm);
+            }
             loadPathsToUi();
             if (findPse()) out(L"pse.exe: " + g_pse);
             else out(L"[ВНИМАНИЕ] pse.exe не найден (положите рядом с программой или в PATH).");
@@ -1066,6 +1259,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 case IDC_BTN_UNINSTALL: startTask(T_UNINSTALL); break;
                 case IDC_BTN_CRYPTO: startTask(T_CRYPTO); break;
                 case IDC_BTN_REG: startTask(T_REG); break;
+                case IDC_BTN_SNC: startTask(T_SNC); break;
                 case IDC_BTN_STATUS: startTask(T_STATUS); break;
                 default: {
                     int id = LOWORD(w);
@@ -1115,7 +1309,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     wc.lpfnWndProc = wndProc;
     wc.hInstance = hi;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    // Большой значок (панель задач, Alt+Tab) и малый (заголовок окна) из ресурсов
+    wc.hIcon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                                 GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_SMALL), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!wc.hIconSm) wc.hIconSm = wc.hIcon;
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"SapManagerWnd";
     RegisterClassExW(&wc);

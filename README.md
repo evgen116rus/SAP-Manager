@@ -14,6 +14,7 @@
   6. `set_xml_path.reg` (пути XML), применяется к реестру вошедшего пользователя
   7. Настройки SAP Logon (reg) для вошедшего пользователя
 - Проверка, установлен ли SAP GUI (наличие и версия `saplogon.exe`, наличие деинсталлятора).
+- Проверка и исправление SNC. «Статус» проверяет системную переменную `SNC_LIB` и файл, на который она указывает. Кнопка **«Исправить SNC»** (и автоматически после установки Secure Login Client или Crypto) прописывает `SNC_LIB`, чтобы SAP Logon не выдавал ошибку `SNCERR_INIT` / «Unable to load GSS-API DLL named sncgss32.dll» / «Не найден указанный модуль» (126).
 - Проверка компонентов SAP Crypto: на месте / отсутствует / отличается по размеру от эталона. При необходимости копирование.
 - Применение reg-файла в реестр **вошедшего пользователя** удалённого ПК, а не того, от чьего имени запущена программа.
 - Служба «Удалённый реестр» на удалённом ПК переводится в «Автоматически» и запускается только в начале установки и проверки («Статус»). При пустом имени компьютера (локальный режим) она не запускается и не меняется.
@@ -84,25 +85,53 @@ SaplogonOptionsReg=<папка программы>\saplogon_options.reg
 
 Если reg-файл по указанному пути не найден, программа ищет его рядом с exe. Имя службы `ps_sap` и прочие константы по-прежнему задаются в начале `sap_manager.cpp`.
 
-## Сборка (GitHub Actions)
+## Сборка
 
-В репозитории должны быть:
+### Visual Studio
+
+1. Откройте `SapManager.sln` в **Visual Studio 2026** (версия 18.x, набор инструментов v145; нужен компонент «Разработка классических приложений на C++»).
+2. Выберите конфигурацию `Release | x64` (есть также x86 и Debug).
+3. Сборка: Ctrl+Shift+B. Результат: `bin\x64\Release\sap_manager.exe` (статическая среда выполнения, дополнительные DLL не нужны).
+
+Проект настроен на набор инструментов `v145` (MSVC 14.50). Для Visual Studio 2022 замените в `SapManager.vcxproj` значение `PlatformToolset` на `v143` или выберите «Свойства проекта → Общие → Набор инструментов платформы». Решение хранится в классическом формате `.sln`, он открывается в VS 2026 без преобразования.
+
+### Иконки
+
+Иконки лежат в ресурсах проекта (`SapManager.rc`, `resource.h`):
+- `sap_manager.ico` (ID 101): значок exe, панели задач и Alt+Tab;
+- `smalls.ico` (ID 102): маленький значок в заголовке окна.
+
+### GitHub Actions
+
+Структура репозитория:
 
 ```
 sap_manager.cpp
+SapManager.rc
+resource.h
+sap_manager.ico
+smalls.ico
 saplogon_options.reg
 saplogon_options_HKCU.reg
 set_xml_path.reg   (необязательно, запасной вариант)
+SapManager.sln, SapManager.vcxproj   (для сборки в Visual Studio)
 .github/workflows/build.yml
 ```
 
-Сборка запускается при push в `main`/`master`, по тегу `v*` или вручную (workflow_dispatch). Результат (`sap_manager.exe` и reg-файлы) лежит в Actions → запуск → Artifacts. При push тега `v*` файлы добавляются в Release.
+Сборка запускается при push в `main`/`master`, по тегу `v*` или вручную (workflow_dispatch). Workflow вызывает `rc.exe` (ресурсы с иконками) и `cl.exe` напрямую, поэтому не зависит от версии Visual Studio на образе. Результат (`sap_manager.exe` с вшитыми иконками и reg-файлы) лежит в Actions → запуск → Artifacts. При push тега `v*` файлы добавляются в Release.
 
-Локальная сборка (Developer Command Prompt for VS):
+Для иконок обязательны `SapManager.rc`, `resource.h`, `sap_manager.ico` и `smalls.ico` в корне репозитория рядом с `sap_manager.cpp`.
 
-```
-cl /O2 /EHsc /MT /std:c++17 /utf-8 /DUNICODE /D_UNICODE sap_manager.cpp /link /SUBSYSTEM:WINDOWS
-```
+## Исправление SNC (SNC_LIB)
+
+Ошибка SAP Logon «SncPDLInit() == SNCERR_INIT, Unable to load GSS-API DLL named sncgss32.dll» (Error 126) возникает, когда не задана системная переменная `SNC_LIB` или она указывает на несуществующий файл.
+
+Кнопка «Исправить SNC» записывает `SNC_LIB` в системные переменные ПК (через `reg add` и `pse.exe`, в локальном режиме напрямую). Если переменная уже указывает на существующий файл, ничего не меняется. Библиотека выбирается в таком порядке:
+1. Путь из `sap_manager.ini`, секция `[Settings]`, параметр `SncLib=` (по умолчанию пустой).
+2. `sncgss32.dll` из SAP Secure Login Client (`...\SAP\FrontEnd\SecureLogin\lib`).
+3. `sapcrypto.dll` из папки SAP GUI.
+
+Если для ваших ПК нужна конкретная библиотека, задайте её в ini, например `SncLib=C:\Program Files (x86)\SAP\FrontEnd\SAPgui\sapcrypto.dll`. После изменения переменной пользователю нужно выйти из Windows и войти снова.
 
 ## Ограничения и замечания
 
