@@ -19,17 +19,21 @@ jobs:
         with:
           arch: x64
 
-      - name: Build sap_manager.exe
+      # Сборка напрямую через rc.exe и cl.exe: не зависит от версии набора инструментов в .vcxproj
+      - name: Build sap_manager.exe (с иконками)
         shell: cmd
         run: |
           dir
           mkdir dist
           mkdir obj
-          cl /nologo /O2 /EHsc /MT /std:c++17 /utf-8 /DUNICODE /D_UNICODE sap_manager.cpp /Fo:obj\ /Fe:dist\sap_manager.exe /link /SUBSYSTEM:WINDOWS
+          rc /nologo /fo obj\SapManager.res SapManager.rc
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /MT /std:c++17 /utf-8 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS sap_manager.cpp obj\SapManager.res /Fo:obj\ /Fe:dist\sap_manager.exe /link /SUBSYSTEM:WINDOWS
           if errorlevel 1 exit /b 1
           if exist saplogon_options.reg copy /Y saplogon_options.reg dist\
           if exist saplogon_options_HKCU.reg copy /Y saplogon_options_HKCU.reg dist\
           if exist set_xml_path.reg copy /Y set_xml_path.reg dist\
+          dir dist
           exit /b 0
 
       - uses: actions/upload-artifact@v4
