@@ -1,0 +1,69 @@
+name: build
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check repository files
+        shell: pwsh
+        run: |
+          Get-ChildItem | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          $need = 'sap_manager.cpp','SapManager.rc','resource.h','sap_manager.ico','smalls.ico'
+          $missing = $need | Where-Object { -not (Test-Path $_) }
+          if ($missing) {
+            Write-Host "::error::Missing files in repository root: $($missing -join ', ')"
+            exit 1
+          }
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile resources (icons)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force obj, dist | Out-Null
+          $out = & rc /nologo /fo obj\SapManager.res SapManager.rc 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            $out | Select-Object -First 15 | ForEach-Object { Write-Host "::error::rc: $_" }
+            exit 1
+          }
+
+      - name: Build sap_manager.exe
+        shell: pwsh
+        run: |
+          $clArgs = @('/nologo','/O2','/EHsc','/MT','/std:c++17','/utf-8','/DUNICODE','/D_UNICODE','/D_CRT_SECURE_NO_WARNINGS',
+                    'sap_manager.cpp','obj\SapManager.res','/Fo:obj\','/Fe:dist\sap_manager.exe','/link','/SUBSYSTEM:WINDOWS')
+          $out = & cl @clArgs 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            $out | Where-Object { $_ -match 'error' } | Select-Object -First 15 | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
+          foreach ($f in 'saplogon_options.reg','saplogon_options_HKCU.reg','set_xml_path.reg') {
+            if (Test-Path $f) { Copy-Item $f dist\ }
+          }
+          Get-ChildItem dist | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sap_manager
+          path: dist/*
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
